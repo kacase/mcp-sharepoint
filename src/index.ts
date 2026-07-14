@@ -6,6 +6,7 @@ import { z } from "zod";
 import { 
   ListSitesQuerySchema,
   ListDriveItemsQuerySchema,
+  GetDriveItemContentSchema,
   SearchSharePointSchema
 } from "./types.js";
 import { graphClient } from "./graphClient.js";
@@ -427,56 +428,6 @@ server.tool(
 );
 
 
-// ============= SharePoint Site Pages Tools =============
-
-server.tool(
-  "getSitePages",
-  "Gets SharePoint site pages with full content including canvasLayout. Use without pageId to list all pages, or with pageId to get a specific page with its content structure.",
-  {
-    siteId: z.string().describe("ID of the SharePoint site"),
-    pageId: z.string().optional().describe("ID of specific page to retrieve (optional - omit to list all pages)"),
-    top: z.number().int().positive().optional().describe("Maximum number of pages to return when listing all pages")
-  },
-  async (params) => {
-    try {
-      if (params.pageId) {
-        // Get specific page with content
-        const page = await graphClient.getSitePage(params.siteId, params.pageId);
-        
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(page, null, 2)
-            }
-          ]
-        };
-      } else {
-        // List all pages with content
-        const pages = await graphClient.listSitePages(params.siteId, params.top);
-        
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(pages, null, 2)
-            }
-          ]
-        };
-      }
-    } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error getting site pages: ${error instanceof Error ? error.message : String(error)}`
-          }
-        ],
-        isError: true
-      };
-    }
-  }
-);
 
 // ============= SharePoint Search Tools =============
 
@@ -494,6 +445,7 @@ server.tool(
         webUrl: result.webUrl || '',
         summary: result.summary || '',
         hitHighlightedSummary: result.hitHighlightedSummary || '',
+        siteId: result.siteId || 'Unknown',
         resourceType: result.resource?.["@odata.type"] || 'Unknown'
       }));
 
@@ -519,336 +471,56 @@ server.tool(
   }
 );
 
-// ============= Resources =============
+// ============= File Content Tools =============
 
-// Static resource: All accessible SharePoint sites
-server.resource(
-  "sharepoint://sites/all",
-  "Complete list of all SharePoint sites you have access to. This provides an overview of available sites with their IDs, names, descriptions, and URLs. Use the site IDs from this list with other tools and resources.",
-  async (uri) => {
+server.tool(
+  "getDriveItemContent",
+  "Gets the actual content of a specific file from SharePoint. Requires siteId and itemId. Returns text files as UTF-8 text, binary files (like Excel, images) as base64 with proper MIME type.",
+  GetDriveItemContentSchema.shape,
+  async (params) => {
     try {
-      const sites = await graphClient.listSites({});
+      const result = await graphClient.getDriveItemContent(params);
       
-      const formattedSites = sites.map(site => ({
-        id: site.id,
-        name: site.displayName || site.name || 'Unnamed Site',
-        description: site.description || '',
-        webUrl: site.webUrl,
-        hostname: site.siteCollection?.hostname || '',
-        createdDateTime: site.createdDateTime ? new Date(site.createdDateTime).toLocaleString() : 'Unknown'
-      }));
-
       return {
-        contents: [
+        content: [
           {
-            uri: uri.toString(),
-            text: JSON.stringify(formattedSites, null, 2),
-            mimeType: "application/json"
+            type: "text",
+            text: result.content
           }
         ]
       };
     } catch (error) {
       return {
-        contents: [
+        content: [
           {
-            uri: uri.toString(),
-            text: `Error accessing SharePoint sites: ${error instanceof Error ? error.message : String(error)}`,
-            mimeType: "text/plain"
+            type: "text",
+            text: `Error getting drive item content: ${error instanceof Error ? error.message : String(error)}`
           }
-        ]
+        ],
+        isError: true
       };
     }
   }
 );
 
-// Static resource: Root/organization SharePoint site  
-server.resource(
-  "sharepoint://sites/root",
-  "Your organization's main SharePoint site (root site). This is typically the central hub for company-wide content and resources.",
-  async (uri) => {
-    try {
-      const rootSite = await graphClient.getRootSite();
-      
-      const formattedSite = {
-        id: rootSite.id,
-        name: rootSite.displayName || rootSite.name || 'Root Site',
-        description: rootSite.description || '',
-        webUrl: rootSite.webUrl,
-        hostname: rootSite.siteCollection?.hostname || '',
-        createdDateTime: rootSite.createdDateTime ? new Date(rootSite.createdDateTime).toLocaleString() : 'Unknown'
-      };
-
-      return {
-        contents: [
-          {
-            uri: uri.toString(),
-            text: JSON.stringify(formattedSite, null, 2),
-            mimeType: "application/json"
-          }
-        ]
-      };
-    } catch (error) {
-      return {
-        contents: [
-          {
-            uri: uri.toString(),
-            text: `Error accessing root SharePoint site: ${error instanceof Error ? error.message : String(error)}`,
-            mimeType: "text/plain"
-          }
-        ]
-      };
-    }
-  }
-);
-
-// Dynamic resource: Site structure (lists and drives)
-server.resource(
-  "sharepoint://sites/{siteId}/structure", 
-  "Structure of a specific SharePoint site showing all document libraries and lists. Replace {siteId} with actual site ID from sharepoint://sites/all. This shows what content containers are available in the site.",
-  async (uri) => {
-    try {
-      const uriStr = uri.toString();
-      const siteIdMatch = uriStr.match(/sharepoint:\/\/sites\/([^/]+)\/structure/);
-      
-      if (!siteIdMatch) {
-        throw new Error("Invalid site structure URI format");
-      }
-      
-      const siteId = siteIdMatch[1];
-      
-      // Get both lists and drives for the site
-      const [lists, drives] = await Promise.all([
-        graphClient.listSiteLists(siteId),
-        graphClient.listSiteDrives(siteId)
-      ]);
-      
-      const formattedStructure = {
-        siteId,
-        lists: lists.map(list => ({
-          id: list.id,
-          name: list.displayName || list.name || 'Unnamed List',
-          description: list.description || '',
-          webUrl: list.webUrl || '',
-          template: list.list?.template || 'Unknown',
-          hidden: list.list?.hidden || false,
-          type: 'list'
-        })),
-        drives: drives.map(drive => ({
-          id: drive.id,
-          name: drive.name || 'Unnamed Drive',
-          description: drive.description || '',
-          webUrl: drive.webUrl || '',
-          driveType: drive.driveType || 'Unknown',
-          owner: drive.owner?.user?.displayName || 'Unknown',
-          type: 'drive'
-        }))
-      };
-
-      return {
-        contents: [
-          {
-            uri: uri.toString(),
-            text: JSON.stringify(formattedStructure, null, 2),
-            mimeType: "application/json"
-          }
-        ]
-      };
-    } catch (error) {
-      return {
-        contents: [
-          {
-            uri: uri.toString(),
-            text: `Error accessing site structure: ${error instanceof Error ? error.message : String(error)}`,
-            mimeType: "text/plain"
-          }
-        ]
-      };
-    }
-  }
-);
-
-// Dynamic resource: Folder/drive contents  
-server.resource(
-  "sharepoint://sites/{siteId}/files/{path}",
-  "Browse files and folders in a SharePoint site. Replace {siteId} with site ID and {path} with folder path (use 'root' for top level). Example: sharepoint://sites/mysite.sharepoint.com,abc123/files/Documents/Projects",
-  async (uri) => {
-    try {
-      const uriStr = uri.toString();
-      const pathMatch = uriStr.match(/sharepoint:\/\/sites\/([^/]+)\/files\/(.+)/);
-      
-      if (!pathMatch) {
-        throw new Error("Invalid files URI format");
-      }
-      
-      const siteId = pathMatch[1];
-      let path = pathMatch[2];
-      
-      // Handle special case for root
-      if (path === 'root') {
-        path = '';
-      } else {
-        // Decode URI component
-        path = decodeURIComponent(path);
-      }
-      
-      const items = await graphClient.listDriveItems({
-        siteId,
-        path: path || undefined
-      });
-      
-      const formattedItems = {
-        siteId,
-        path: path || '/',
-        items: items.map(item => ({
-          id: item.id,
-          name: item.name,
-          webUrl: item.webUrl || '',
-          size: item.size || 0,
-          isFolder: !!item.folder,
-          isFile: !!item.file,
-          mimeType: item.file?.mimeType || null,
-          childCount: item.folder?.childCount || null,
-          lastModifiedDateTime: item.lastModifiedDateTime ? new Date(item.lastModifiedDateTime).toLocaleString() : 'Unknown',
-          lastModifiedBy: item.lastModifiedBy?.user?.displayName || 'Unknown'
-        }))
-      };
-
-      return {
-        contents: [
-          {
-            uri: uri.toString(),
-            text: JSON.stringify(formattedItems, null, 2),
-            mimeType: "application/json"
-          }
-        ]
-      };
-    } catch (error) {
-      return {
-        contents: [
-          {
-            uri: uri.toString(),
-            text: `Error accessing folder contents: ${error instanceof Error ? error.message : String(error)}`,
-            mimeType: "text/plain"
-          }
-        ]
-      };
-    }
-  }
-);
-
-// Dynamic resource: Search results
-server.resource(
-  "sharepoint://search/{query}",
-  "Search results across all SharePoint content. Replace {query} with URL-encoded search terms. Example: sharepoint://search/budget%202024 or sharepoint://search/project%20proposal. Returns top 20 matching items.",
-  async (uri) => {
-    try {
-      const uriStr = uri.toString();
-      const queryMatch = uriStr.match(/sharepoint:\/\/search\/(.+)/);
-      
-      if (!queryMatch) {
-        throw new Error("Invalid search URI format");
-      }
-      
-      const query = decodeURIComponent(queryMatch[1]);
-      
-      const results = await graphClient.searchSharePoint({
-        query,
-        top: 20
-      });
-      
-      const formattedResults = {
-        query,
-        resultCount: results.length,
-        results: results.map(result => ({
-          id: result.id,
-          name: result.name || result.title || 'Unnamed',
-          webUrl: result.webUrl || '',
-          summary: result.summary || '',
-          resourceType: result.resource?.["@odata.type"] || 'Unknown'
-        }))
-      };
-
-      return {
-        contents: [
-          {
-            uri: uri.toString(),
-            text: JSON.stringify(formattedResults, null, 2),
-            mimeType: "application/json"
-          }
-        ]
-      };
-    } catch (error) {
-      return {
-        contents: [
-          {
-            uri: uri.toString(),
-            text: `Error performing search: ${error instanceof Error ? error.message : String(error)}`,
-            mimeType: "text/plain"
-          }
-        ]
-      };
-    }
-  }
-);
-
-// Dynamic resource: File content
-server.resource(
-  "sharepoint://sites/{siteId}/items/{itemId}/content",
-  "Get the actual content of a specific file from SharePoint. Replace {siteId} with site ID and {itemId} with file item ID. Returns text files as UTF-8 text, binary files (like Excel, images) as base64 with proper MIME type. Example: sharepoint://sites/mysite.sharepoint.com,abc123/items/01ABCDEF123456789/content",
-  async (uri) => {
-    try {
-      const uriStr = uri.toString();
-      const pathMatch = uriStr.match(/sharepoint:\/\/sites\/([^/]+)\/items\/([^/]+)\/content/);
-      
-      if (!pathMatch) {
-        throw new Error("Invalid file content URI format");
-      }
-      
-      const siteId = pathMatch[1];
-      const itemId = pathMatch[2];
-      
-      const result = await graphClient.getDriveItemContent({
-        siteId,
-        itemId
-      });
-      
-      // Determine MIME type for response
-      const mimeType = result.mimeType || (result.isBase64 ? "application/octet-stream" : "text/plain");
-      
-      if (result.isBase64) {
-        // For binary files (Excel, images, etc.), return as base64 with proper MIME type
-        return {
-          contents: [
-            {
-              uri: uri.toString(),
-              text: result.content,
-              mimeType: mimeType
-            }
-          ]
-        };
-      } else {
-        // For text files, return as text
-        return {
-          contents: [
-            {
-              uri: uri.toString(),
-              text: result.content,
-              mimeType: mimeType
-            }
-          ]
-        };
-      }
-    } catch (error) {
-      return {
-        contents: [
-          {
-            uri: uri.toString(),
-            text: `Error accessing file content: ${error instanceof Error ? error.message : String(error)}`,
-            mimeType: "text/plain"
-          }
-        ]
-      };
-    }
+server.tool(
+  "getSitePageById",
+  "Get a specific SharePoint page by its ID. Returns the page content in JSON format.",
+  {
+    siteId: z.string().describe("SharePoint site ID"),
+    pageId: z.string().describe("Page ID")
+  },
+  async (params) => {
+    const response = await graphClient.getSitePage(params.siteId, params.pageId);
+    
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(response, null, 2)
+        }
+      ]
+    };
   }
 );
 

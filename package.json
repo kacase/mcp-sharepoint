@@ -14,7 +14,14 @@
   "files": [
     "build"
   ],
-  "keywords": ["sharepoint", "mcp", "microsoft-graph", "model-context-protocol", "claude", "llm"],
+  "keywords": [
+    "sharepoint",
+    "mcp",
+    "microsoft-graph",
+    "model-context-protocol",
+    "claude",
+    "llm"
+  ],
   "author": "Emil Oldenburg <kacase@me.com>",
   "license": "MIT",
   "description": "Model Context Protocol server for Microsoft SharePoint integration via Graph API - browse sites, documents, and search content",
@@ -27,7 +34,7 @@
     "url": "https://github.com/kacase/mcp-sharepoint/issues"
   },
   "dependencies": {
-    "@azure/identity": "^3.4.1",
+    "@azure/identity": "^4.11.1",
     "@azure/msal-node": "^3.5.1",
     "@microsoft/microsoft-graph-client": "^3.0.7",
     "@modelcontextprotocol/sdk": "^1.10.2",

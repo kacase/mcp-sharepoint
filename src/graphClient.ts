@@ -13,6 +13,8 @@ import {
   SearchSharePointParams,
   SharePointSearchResult
 } from './types.js';
+import { RegisteredResource } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { Resource, ResourceContents } from '@modelcontextprotocol/sdk/types.js';
 
 const msalAuthProvider = async (done: (error: any, accessToken: string | null) => void) => {
   try {
@@ -166,13 +168,17 @@ export class GraphClient {
     
     if (query.driveId) {
       if (query.path) {
-        endpoint = `/sites/${query.siteId}/drives/${query.driveId}/root:/${query.path}:/children`;
+        // Encode each path segment separately for proper SharePoint path handling
+        const pathSegments = query.path.split('/').map(segment => encodeURIComponent(segment)).join('/');
+        endpoint = `/sites/${query.siteId}/drives/${query.driveId}/root:/${pathSegments}:/children`;
       } else {
         endpoint = `/sites/${query.siteId}/drives/${query.driveId}/root/children`;
       }
     } else {
       if (query.path) {
-        endpoint = `/sites/${query.siteId}/drive/root:/${query.path}:/children`;
+        // Encode each path segment separately for proper SharePoint path handling
+        const pathSegments = query.path.split('/').map(segment => encodeURIComponent(segment)).join('/');
+        endpoint = `/sites/${query.siteId}/drive/root:/${pathSegments}:/children`;
       } else {
         endpoint = `/sites/${query.siteId}/drive/root/children`;
       }
@@ -223,54 +229,83 @@ export class GraphClient {
   async getDriveItemContent(params: GetDriveItemContentParams): Promise<{ content: string; isBase64: boolean; mimeType?: string }> {
     await this.ensureAuthenticated();
 
-    let endpoint: string;
-    if (params.driveId) {
-      endpoint = `/sites/${params.siteId}/drives/${params.driveId}/items/${params.itemId}/content`;
-    } else {
-      endpoint = `/sites/${params.siteId}/drive/items/${params.itemId}/content`;
-    }
+    try {
+      // First get the item metadata to determine content type and validate it exists
+      const itemEndpoint = params.driveId 
+        ? `/sites/${params.siteId}/drives/${params.driveId}/items/${params.itemId}`
+        : `/sites/${params.siteId}/drive/items/${params.itemId}`;
+      
+      const itemMetadata = await this.client.api(itemEndpoint).get();
+      
+      // Check if this is a file (not a folder)
+      if (!itemMetadata.file) {
+        throw new Error(`Item '${itemMetadata.name}' is not a file. Cannot retrieve content for folders or other non-file items.`);
+      }
 
-    // First get the item metadata to determine content type
-    const itemEndpoint = params.driveId 
-      ? `/sites/${params.siteId}/drives/${params.driveId}/items/${params.itemId}`
-      : `/sites/${params.siteId}/drive/items/${params.itemId}`;
+      const mimeType = itemMetadata.file?.mimeType;
+
+      // Get the content endpoint
+      const contentEndpoint = params.driveId 
+        ? `/sites/${params.siteId}/drives/${params.driveId}/items/${params.itemId}/content`
+        : `/sites/${params.siteId}/drive/items/${params.itemId}/content`;
+
+      // Get the content as a stream
+      const response = await this.client.api(contentEndpoint).getStream();
+      
+      // Convert stream to buffer
+      const chunks: Buffer[] = [];
+      for await (const chunk of response) {
+        chunks.push(Buffer.from(chunk));
+      }
+      const buffer = Buffer.concat(chunks);
+
+      // Determine if this should be treated as text or binary
+      const isTextFile = mimeType && (
+        mimeType.startsWith('text/') ||
+        mimeType === 'application/json' ||
+        mimeType === 'application/xml' ||
+        mimeType === 'application/javascript' ||
+        mimeType === 'application/typescript' ||
+        mimeType.includes('xml')
+      );
+
+      if (isTextFile) {
+        return {
+          content: buffer.toString('utf-8'),
+          isBase64: false,
+          mimeType
+        };
+      } else {
+        return {
+          content: buffer.toString('base64'),
+          isBase64: true,
+          mimeType
+        };
+      }
+    } catch (error: any) {
+      // Enhance error messages for better debugging
+      if (error.code === 'itemNotFound' || error.message?.includes('not found')) {
+        throw new Error(`File not found. Please verify the siteId '${params.siteId}' and itemId '${params.itemId}' are correct. You can use listDriveItems to find valid item IDs.`);
+      } else if (error.code === 'forbidden' || error.message?.includes('Forbidden')) {
+        throw new Error(`Access denied to file. You may not have permission to read this file.`);
+      } else if (error.code === 'unauthorized' || error.message?.includes('Unauthorized')) {
+        throw new Error(`Authentication failed. Please refresh your token using the refreshAuthToken tool.`);
+      } else {
+        throw new Error(`Failed to get file content: ${error.message || String(error)}`);
+      }
+    }
+  }
+
+  // ============= SharePoint Site Pages Methods =============
+
+  async getSitePage(siteId: string, pageId: string): Promise<any> {
+    await this.ensureAuthenticated();
     
-    const itemMetadata = await this.client.api(itemEndpoint).get();
-    const mimeType = itemMetadata.file?.mimeType;
-
-    // Get the content as a stream
-    const response = await this.client.api(endpoint).getStream();
+    const response = await this.client.api(`/sites/${siteId}/pages/${pageId}`)
+      .expand('canvasContent,webParts,clientSideComponents')
+      .get();
     
-    // Convert stream to buffer
-    const chunks: Buffer[] = [];
-    for await (const chunk of response) {
-      chunks.push(Buffer.from(chunk));
-    }
-    const buffer = Buffer.concat(chunks);
-
-    // Determine if this should be treated as text or binary
-    const isTextFile = mimeType && (
-      mimeType.startsWith('text/') ||
-      mimeType === 'application/json' ||
-      mimeType === 'application/xml' ||
-      mimeType === 'application/javascript' ||
-      mimeType === 'application/typescript' ||
-      mimeType.includes('xml')
-    );
-
-    if (isTextFile) {
-      return {
-        content: buffer.toString('utf-8'),
-        isBase64: false,
-        mimeType
-      };
-    } else {
-      return {
-        content: buffer.toString('base64'),
-        isBase64: true,
-        mimeType
-      };
-    }
+    return response;
   }
 
   // ============= SharePoint Search Methods =============
@@ -302,15 +337,24 @@ export class GraphClient {
     
     if (response.value && response.value.length > 0 && response.value[0].hitsContainers) {
       const hits = response.value[0].hitsContainers[0]?.hits || [];
-      return hits.map((hit: any) => ({
-        id: hit.hitId,
-        webUrl: hit.resource?.webUrl,
-        name: hit.resource?.name,
-        title: hit.resource?.title,
-        summary: hit.summary,
-        hitHighlightedSummary: hit.hitHighlightedSummary,
-        resource: hit.resource
-      }));
+      return hits.map((hit: any) => {
+        // Extract site ID from parentReference if available
+        let siteId = null;
+        if (hit.resource?.parentReference?.siteId) {
+          siteId = hit.resource.parentReference.siteId;
+        }
+        
+        return {
+          id: hit.hitId,
+          webUrl: hit.resource?.webUrl,
+          name: hit.resource?.name,
+          title: hit.resource?.title,
+          summary: hit.summary,
+          hitHighlightedSummary: hit.hitHighlightedSummary,
+          siteId: siteId,
+          resource: hit.resource
+        };
+      });
     }
 
     return [];
@@ -326,39 +370,13 @@ export class GraphClient {
     return response;
   }
 
-  // ============= SharePoint Site Pages Methods =============
+  // ============= Generic Graph API Methods =============
 
   /**
-   * List all site pages in a SharePoint site with canvasLayout included
+   * Generic method to call any Graph API endpoint
    */
-  async listSitePages(siteId: string, top?: number): Promise<SharePointSitePage[]> {
+  async callGraphApi(endpoint: string): Promise<any> {
     await this.ensureAuthenticated();
-
-    let endpoint = `/sites/${siteId}/pages`;
-    const queryParams = new URLSearchParams();
-    
-    // Always expand canvasLayout to get page content
-    queryParams.append('$expand', 'canvasLayout');
-    
-    if (top) {
-      queryParams.append('$top', top.toString());
-    }
-
-    endpoint += `?${queryParams.toString()}`;
-
-    const response = await this.client.api(endpoint).get();
-    return response.value;
-  }
-
-  /**
-   * Get a specific site page by ID with canvasLayout included
-   */
-  async getSitePage(siteId: string, pageId: string): Promise<SharePointSitePage> {
-    await this.ensureAuthenticated();
-
-    // Always expand canvasLayout to get page content
-    const endpoint = `/sites/${siteId}/pages/${pageId}/microsoft.graph.sitePage?$expand=canvasLayout`;
-
     const response = await this.client.api(endpoint).get();
     return response;
   }

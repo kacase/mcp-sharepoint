@@ -136,6 +136,7 @@ export const SharePointSearchResultSchema = z.object({
   title: z.string().optional(),
   summary: z.string().optional(),
   hitHighlightedSummary: z.string().optional(),
+  siteId: z.string().optional(),
   resource: z.object({
     "@odata.type": z.string().optional(),
     id: z.string().optional(),
